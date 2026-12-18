@@ -21,6 +21,7 @@ impl Options {
                     "Almavorn {}\nUsage: almavorn [--data-dir DIRECTORY] [MUSIC FILES...]\nИспользование: almavorn [--data-dir КАТАЛОГ] [МУЗЫКАЛЬНЫЕ ФАЙЛЫ...]\nУправление работающим плеером:\n  --play | --pause | --play-pause | --stop | --next | --previous\n  --volume-up | --volume-down | --volume 0..100\n  --command ИМЯ     выполнить действие (--commands: список)\n  --status          состояние плеера\n  --niri-bindings   вывести глобальные сочетания для niri\n--version: version / версия. F1: help / помощь. Q: quit / выход.",
                     env!("CARGO_PKG_VERSION")
                 );
+                println!("  --search-track QUERY    поиск в локальной фонотеке\n  --play-track QUERY      воспроизвести однозначное совпадение");
                 return Ok(None);
             } else if argument == "--version" || argument == "-V" {
                 println!("Almavorn {}", env!("CARGO_PKG_VERSION"));
@@ -32,7 +33,7 @@ impl Options {
                         .context("--data-dir requires a directory")?,
                 );
             } else if argument == "--commands" {
-                println!("play\npause\nstatus\nniri-bindings");
+                println!("play\npause\nstatus\nniri-bindings\nsearch-track QUERY\nplay-track QUERY");
                 for (action, name) in crate::remote::COMMANDS {
                     println!(
                         "{name:<20} {}",
@@ -51,6 +52,17 @@ impl Options {
                 request = Some(Request::parse(
                     name.to_str().context("Command name must be UTF-8")?,
                 )?);
+            } else if argument == "--search-track" || argument == "--play-track" {
+                ensure!(request.is_none(), "Укажите одну команду за вызов");
+                let query = arguments.next().and_then(|v| v.into_string().ok())
+                    .context("Укажите строку поиска в UTF-8")?;
+                ensure!(!query.trim().is_empty() && query.len() <= 512 && !query.chars().any(char::is_control),
+                    "Нужно название песни или исполнитель до 512 байт");
+                request = Some(if argument == "--play-track" {
+                    Request::PlayTrack(query)
+                } else {
+                    Request::SearchTrack(query)
+                });
             } else if argument == "--volume" {
                 ensure!(request.is_none(), "Укажите одну команду за вызов");
                 let value: u8 = arguments

@@ -47,6 +47,8 @@ impl App {
 
     fn remote_request(&mut self, request: &Request) -> Result<String> {
         match request {
+            Request::SearchTrack(query) => return self.remote_track(query, false),
+            Request::PlayTrack(query) => return self.remote_track(query, true),
             Request::Status => {
                 return Ok(serde_json::to_string_pretty(&serde_json::json!({
                     "playing": self.playback_active() && !self.paused(),
@@ -55,6 +57,8 @@ impl App {
                     "volume": (self.settings.preferences.volume * 100.0).round() as u8,
                     "position_ms": self.position_ms(),
                     "track": self.playback.current.as_ref().map(|track| &track.title),
+                    "track_id": self.playback.current.as_ref().map(|track| track.id),
+                    "artist": self.playback.current.as_ref().map(|track| &track.artist),
                     "mode": self.settings.mode.key(),
                 }))?);
             }
@@ -76,6 +80,54 @@ impl App {
             Request::Action(action) => self.remote_action(*action)?,
         }
         Ok(String::new())
+    }
+
+    fn remote_track(&mut self, input: &str, play: bool) -> Result<String> {
+        let query = input.trim();
+        ensure!(!query.is_empty() && input.len() <= 512 && !input.chars().any(char::is_control),
+            "Некорректная строка поиска");
+        let filter = crate::track_query::TrackQuery::new(query);
+        let exact = query.to_lowercase();
+        let mut ids = std::collections::HashSet::new();
+        let mut matches = Vec::new();
+        let mut first = None;
+        let mut exact_hit = None;
+        let mut exact_count = 0;
+        for (p, playlist) in self.playlists().iter().enumerate() {
+            for (i, entry) in playlist.entries.iter().enumerate() {
+                let track = &entry.track;
+                if !filter.matches_track(track) || !ids.insert(track.id) {
+                    continue;
+                }
+                first.get_or_insert((p, i));
+                let is_exact = track.title.to_lowercase() == exact;
+                if is_exact {
+                    exact_count += 1;
+                    exact_hit = Some((p, i));
+                }
+                if matches.len() < 10 || (is_exact && exact_count <= 10) {
+                    let short = |s: &str| s.chars().filter(|c| !c.is_control()).take(100).collect::<String>();
+                    let result = serde_json::json!({"title":short(&track.title),
+                        "artist":short(&track.artist),"album":short(&track.album)});
+                    if is_exact {
+                        matches.insert(exact_count - 1, result);
+                        matches.truncate(10);
+                    } else {
+                        matches.push(result);
+                    }
+                }
+            }
+        }
+        let mut response = serde_json::json!({"found":ids.len(),"matches":matches,"requested":false});
+        let selected = if ids.len() == 1 { first } else if exact_count == 1 { exact_hit } else { None };
+        if play && let Some((p, i)) = selected {
+            ensure!(!self.writing_tags(), "Дождитесь записи изменений аудиофайла.");
+            let playlist = &self.playlists()[p];
+            response["track_id"] = serde_json::json!(playlist.entries[i].track.id);
+            self.prepare_playback(playlist.entries.clone().into(), playlist.id, i)?;
+            response["requested"] = serde_json::json!(true);
+        }
+        Ok(serde_json::to_string(&response)?)
     }
 
     fn remote_action(&mut self, action: Action) -> Result<()> {

@@ -99,6 +99,8 @@ pub enum Request {
     Play,
     Pause,
     Volume(u8),
+    SearchTrack(String),
+    PlayTrack(String),
     Status,
     NiriBindings,
 }
