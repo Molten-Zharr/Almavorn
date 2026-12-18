@@ -36,12 +36,22 @@ impl App {
     }
 
     pub(super) fn publish_mpris(&mut self) {
-        if self.mpris.as_ref().is_some_and(Bridge::due) {
+        if self.mpris.as_ref().is_some_and(|bridge| bridge.due(&self.local_player())) {
             let snapshot = self.mpris_snapshot();
             if let Some(bridge) = &mut self.mpris {
                 bridge.publish(snapshot);
             }
         }
+    }
+
+    fn local_player(&self) -> Option<std::sync::Weak<rodio::Player>> {
+        if self.services_remote_active() || self.preparing_playback()
+            || self.playback.seek_paused.is_some() || !self.allowed(Action::TogglePlay)
+        {
+            return None;
+        }
+        let audio = self.playback.audio.as_ref()?;
+        audio.has_track().then(|| audio.player_handle())
     }
 
     fn mpris_snapshot(&self) -> Snapshot {
@@ -57,6 +67,7 @@ impl App {
             }
         };
         Snapshot {
+            player: self.local_player(),
             track: self.playback.current.as_ref().map(|track| TrackInfo {
                 id: format!("/org/mpris/MediaPlayer2/track/t{}", track.id.unsigned_abs()),
                 title: track.title.clone(),

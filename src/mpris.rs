@@ -29,8 +29,9 @@ pub(crate) struct TrackInfo {
     pub length: i64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Snapshot {
+    pub player: Option<std::sync::Weak<rodio::Player>>,
     pub track: Option<TrackInfo>,
     pub status: &'static str,
     pub position: i64,
@@ -122,12 +123,13 @@ pub(crate) struct Bridge {
 impl Bridge {
     pub fn start(runtime: &Runtime, snapshot: Snapshot) -> Self {
         let (sender, commands) = mpsc::channel(32);
-        let (state, receiver) = watch::channel(snapshot);
+        let (state, _) = watch::channel(snapshot);
+        let updates = state.clone();
         let (status_sender, status) = watch::channel(Status::Connecting);
         let task = runtime.spawn(async move {
             loop {
-                let result = serve(sender.clone(), receiver.clone(), &status_sender).await;
-                if receiver.has_changed().is_err() {
+                let result = serve(sender.clone(), updates.clone(), &status_sender).await;
+                if sender.is_closed() {
                     break;
                 }
                 if let Err(error) = result {
@@ -145,12 +147,24 @@ impl Bridge {
         }
     }
 
-    pub fn due(&self) -> bool {
-        Instant::now() >= self.next_update
+    pub fn due(&self, player: &Option<std::sync::Weak<rodio::Player>>) -> bool {
+        Instant::now() >= self.next_update || match (&self.state.borrow().player, player) {
+            (Some(old), Some(new)) => !old.ptr_eq(new),
+            (None, None) => false,
+            _ => true,
+        }
     }
 
-    pub fn publish(&mut self, snapshot: Snapshot) {
-        self.state.send_replace(snapshot);
+    pub fn publish(&mut self, mut snapshot: Snapshot) {
+        self.state.send_modify(|current| {
+            // A media key may have landed while the UI was building this snapshot.
+            if let Some(player) = snapshot.player.as_ref().and_then(std::sync::Weak::upgrade)
+                && !player.empty()
+            {
+                snapshot.status = if player.is_paused() { "Paused" } else { "Playing" };
+            }
+            *current = snapshot;
+        });
         self.next_update = Instant::now() + Duration::from_millis(100);
     }
 }
@@ -164,11 +178,34 @@ impl Drop for Bridge {
 #[derive(Clone)]
 struct Interface {
     commands: mpsc::Sender<Incoming>,
-    state: watch::Receiver<Snapshot>,
+    state: watch::Sender<Snapshot>,
 }
 
 impl Interface {
     async fn call(&self, command: Command) -> fdo::Result<()> {
+        // Wayland may withhold frames when the window is entirely offscreen.
+        // Only a loaded local track can be controlled without the application loop.
+        if matches!(command, Command::Play | Command::Pause | Command::PlayPause)
+            && self.state.send_if_modified(|snapshot| {
+                let Some(player) = snapshot.player.as_ref().and_then(std::sync::Weak::upgrade)
+                    .filter(|player| !player.empty())
+                else {
+                    return false;
+                };
+                let pause = matches!(command, Command::Pause)
+                    || (matches!(command, Command::PlayPause) && !player.is_paused());
+                if pause {
+                    player.pause();
+                    snapshot.status = "Paused";
+                } else {
+                    player.play();
+                    snapshot.status = "Playing";
+                }
+                true
+            })
+        {
+            return Ok(());
+        }
         let (reply, receiver) = oneshot::channel();
         self.commands
             .try_send(Incoming { command, reply })
@@ -373,14 +410,15 @@ async fn connect(interface: Interface) -> zbus::Result<(Connection, String)> {
 
 async fn serve(
     commands: mpsc::Sender<Incoming>,
-    mut state: watch::Receiver<Snapshot>,
+    updates: watch::Sender<Snapshot>,
     status: &watch::Sender<Status>,
 ) -> zbus::Result<()> {
+    let mut state = updates.subscribe();
     let (connection, name) = tokio::time::timeout(
         Duration::from_secs(5),
         connect(Interface {
             commands,
-            state: state.clone(),
+            state: updates,
         }),
     )
     .await

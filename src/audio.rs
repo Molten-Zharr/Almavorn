@@ -92,7 +92,7 @@ fn prefetch_frame(source: &mut impl Source) -> Option<std::vec::IntoIter<f32>> {
 
 pub struct Audio {
     device: MixerDeviceSink,
-    player: Player,
+    player: Arc<Player>,
     started: bool,
     position: Arc<AtomicU64>,
     reverse: bool,
@@ -109,7 +109,7 @@ impl Audio {
         let mut device =
             DeviceSinkBuilder::open_default_sink().context(AppError::AudioUnavailable)?;
         device.log_on_drop(false);
-        let player = Player::connect_new(device.mixer());
+        let player = Arc::new(Player::connect_new(device.mixer()));
         player.set_volume(volume);
         Ok(Self {
             device,
@@ -251,7 +251,7 @@ impl Audio {
     pub fn play_prepared_at(&mut self, source: PreparedAudio, paused: bool, position: Duration) {
         let volume = self.player.volume();
         self.player.stop();
-        self.player = Player::connect_new(self.device.mixer());
+        self.player = Arc::new(Player::connect_new(self.device.mixer()));
         self.player.set_volume(volume);
         self.set_paused(paused);
         self.reverse = source.reverse;
@@ -317,6 +317,11 @@ impl Audio {
     }
     pub(crate) fn reversed(&self) -> bool {
         self.reverse
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn player_handle(&self) -> std::sync::Weak<Player> {
+        Arc::downgrade(&self.player)
     }
 
     pub fn toggle(&self) {
